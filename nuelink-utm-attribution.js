@@ -2,13 +2,12 @@
 // a visitor arrives with in the `nl_first_paid` cookie on .nuelink.com, and builds the
 // payload sent with the signup. Exposes window.NuelinkAttribution.getSignupPayload().
 //
-// Kept identical, from the line below this comment on, to the public pages' copy in
-// kreatinc/nuelink-public-pages (src/scripts/nuelink-utm-attribution.js). Change both in
-// reviewed PRs. This copy is published to github.com/kreatinc/res, which the signup page
-// loads from jsDelivr @latest (the newest tag, not main); never edit kreatinc/res directly.
-// Internal-label and Meta click rules match nuelink-offers/src/lib/attribution.ts.
-// What this does and why: docs/attribution-script.md in nuelink-public-pages. Tests, from
-// that repo: node scripts/test-attribution-script.mjs <path to this file>
+// The signup page bundles this file (imported by resources/js/signup/Step1Component.vue),
+// so a change here reaches signups only after `npm run signup`. It is also published to
+// github.com/kreatinc/res for anything still loading it from jsDelivr (@main, @latest);
+// never edit kreatinc/res directly.
+// Internal-label and Meta click rules match nuelink-offers/src/lib/attribution.ts
+// (attribution-v3). Tests: node tests/js/attribution-script.test.mjs
 
 (function () {
   const ATTRIBUTION_COOKIE = 'nl_first_paid';
@@ -112,11 +111,36 @@
     return Number.isSafeInteger(n) && n > 0 && n <= Date.now() ? n : null;
   }
 
-  // fb.<n>.<time>.<click ID>, or null when malformed.
+  // Meta's _fbc is fb.<n>.<time ms>.<payload>[.<appendix>]. The pixel writes a 2- or
+  // 8-character appendix; any base64url one is accepted, since it is only passed through.
+  // Returns the payload as id, or null when malformed.
+  const FBC_PATTERN = /^fb\.(\d{1,4})\.([1-9]\d{12,13})\.([A-Za-z0-9_-]{1,512})(?:\.[A-Za-z0-9_-]{2,64})?$/;
   function parseFbc(value) {
-    const match = /^fb\.\d+\.(\d+)\.(.+)$/.exec(value || '');
-    const time = match && validTime(match[1]);
-    return time ? { id: match[2], time: time, value: value } : null;
+    const match = FBC_PATTERN.exec(value || '');
+    const time = match && validTime(match[2]);
+    return time && cleanClickId(match[3]) ? { id: match[3], time: time, value: value } : null;
+  }
+
+  // A click ID without text glued on after a dot. Real fbclids have no dot, but older offer
+  // links sent "<fbclid>.<appendix>", and the pixel stores a dot as "__DOT__".
+  function cleanClickId(value) {
+    return String(value || '').replace(/__DOT__/g, '.').split('.')[0];
+  }
+
+  // Whether two click IDs name the same Meta click. Our pixel appends "_aem_<brid>" /
+  // "_waaem_<waaem>" to an fbclid, or replaces the "_aem_" part an fbclid already has, so the
+  // parts before "_aem_" are compared when long enough to identify a click (30 characters).
+  const EXTRA_IDS = /_(?:aem|waaem)_/;
+  function sameMetaClick(a, b) {
+    const ca = cleanClickId(a);
+    const cb = cleanClickId(b);
+    if (!ca || !cb) return false;
+    if (ca === cb) return true;
+    const short = ca.length <= cb.length ? ca : cb;
+    const long = short === ca ? cb : ca;
+    if (long.startsWith(short) && /^_(?:aem|waaem)_[A-Za-z0-9_-]+$/.test(long.slice(short.length))) return true;
+    const prefix = short.split(EXTRA_IDS)[0];
+    return EXTRA_IDS.test(short) && EXTRA_IDS.test(long) && prefix.length >= 30 && prefix === long.split(EXTRA_IDS)[0];
   }
 
   // When the stored Facebook click happened: its own time if one was known at
@@ -127,31 +151,48 @@
 
   // fbclid, fbc and fbclid_timestamp_ms always describe the same click.
   function selectMetaClick(urlParams, firstTouchData) {
-    const candidates = [urlParams._fbc, getCookie('_fbc')].map(parseFbc).filter(Boolean);
-    const urlFbclid = urlParams.fbclid;
+    const urlFbclid = cleanClickId(urlParams.fbclid) || null;
+    const live = parseFbc(getCookie('_fbc'));
+    const forwarded = parseFbc(urlParams._fbc);
+    // The live cookie first: an _fbc on the URL may be from an older link.
+    const candidates = [live, forwarded].filter(Boolean);
 
-    // The URL names the click: use an _fbc only if it is for that click.
+    // The URL names the click: use an _fbc only if it is for that click, unless the pixel's
+    // cookie holds a different click known to be newer (an ad that linked straight to signup
+    // after an offer page). A URL click with no known time is one that just happened, so the
+    // pixel may not have recorded it yet: it stays.
     if (urlFbclid) {
-      const match = candidates.find((entry) => entry.id === urlFbclid);
-      if (match) return { fbclid: urlFbclid, fbc: match.value, time: match.time };
-      const time = validTime(urlParams.fbclid_timestamp_ms) ||
-        (firstTouchData.fbclid === urlFbclid ? storedClickTime(firstTouchData) : null) ||
-        Date.now();
+      const urlTime = validTime(urlParams.fbclid_timestamp_ms) ||
+        (forwarded && sameMetaClick(forwarded.id, urlFbclid) ? forwarded.time : null) ||
+        (sameMetaClick(firstTouchData.fbclid, urlFbclid) ? storedClickTime(firstTouchData) : null);
+      const newer = live && urlTime && !sameMetaClick(live.id, urlFbclid) && live.time > urlTime;
+      const match = newer ? live : candidates.find((entry) => sameMetaClick(entry.id, urlFbclid));
+      if (match) return fromFbc(match, newer || !urlTime ? null : urlTime);
+      const time = urlTime || Date.now();
       return { fbclid: urlFbclid, fbc: `fb.1.${time}.${urlFbclid}`, time: time };
     }
 
     // No click on the URL: an existing _fbc (usually the Meta pixel's record of
     // the latest click) decides, and the ID and time are read from it.
-    if (candidates.length) {
-      return { fbclid: candidates[0].id, fbc: candidates[0].value, time: candidates[0].time };
-    }
+    if (candidates.length) return fromFbc(candidates[0], null);
 
     // Otherwise the first-touch click, with the time stored for it.
-    if (firstTouchData.fbclid) {
+    const firstFbclid = cleanClickId(firstTouchData.fbclid);
+    if (firstFbclid) {
       const firstTime = storedClickTime(firstTouchData) || Date.now();
-      return { fbclid: firstTouchData.fbclid, fbc: `fb.1.${firstTime}.${firstTouchData.fbclid}`, time: firstTime };
+      return { fbclid: firstFbclid, fbc: `fb.1.${firstTime}.${firstFbclid}`, time: firstTime };
     }
     return { fbclid: null, fbc: null, time: validTime(firstTouchData.first_seen_ms) || Date.now() };
+  }
+
+  // The click an _fbc names. An _fbc in good shape is sent unchanged, appendix and "_aem_"
+  // parts included; one with text glued onto its click ID is rebuilt clean, at storedTime
+  // when the same click's time is already known.
+  function fromFbc(entry, storedTime) {
+    const id = cleanClickId(entry.id);
+    if (id === entry.id) return { fbclid: id, fbc: entry.value, time: entry.time };
+    const time = storedTime || entry.time;
+    return { fbclid: id, fbc: `fb.1.${time}.${id}`, time: time };
   }
 
   function initAttributionCapture() {
@@ -164,6 +205,8 @@
 
     if (!readFirstTouch() && hasPaidParam) {
       const nowMs = Date.now();
+      // The Facebook click and its own time, so later pages without it on the URL send the same fbc.
+      const meta = cleanClickId(params.fbclid) ? selectMetaClick(params, {}) : null;
       const cookiePayload = {
         first_paid_source: params.first_paid_source || params.utm_source || null,
         first_paid_medium: params.first_paid_medium || params.utm_medium || null,
@@ -175,9 +218,8 @@
         offer_landing_host: params.offer_landing_host || window.location.hostname,
         offer_name: params.offer_name || null,
 
-        fbclid: params.fbclid || null,
-        // The click's own time, so later pages without it on the URL send the same fbc.
-        fbclid_timestamp_ms: params.fbclid ? selectMetaClick(params, {}).time : null,
+        fbclid: meta ? meta.fbclid : null,
+        fbclid_timestamp_ms: meta ? meta.time : null,
         gclid: params.gclid || null,
         gbraid: params.gbraid || null,
         wbraid: params.wbraid || null,
